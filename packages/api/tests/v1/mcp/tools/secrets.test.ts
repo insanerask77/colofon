@@ -242,6 +242,7 @@ describe("requestTool", () => {
             contentType: "application/zip",
             size: 2048,
             complete: true,
+            kept: { state: "not-kept" },
           },
         },
       }),

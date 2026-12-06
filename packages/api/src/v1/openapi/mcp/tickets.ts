@@ -4,7 +4,8 @@ import type { SaveApiInput } from "#v1/openapi/store/apis"
 
 // The single-use tickets of `/mcp/upload`: what a later request there may
 // do, and for whom: send a call's body (`api_upload`), send the document an
-// API is saved with (`api_save`) or download a written one (`api_document`).
+// API is saved with (`api_save`), download a written one (`api_document`) or
+// download the binary response of a call (`api_call`).
 // Kept in memory, by the ticket's hash: the backend is a single instance,
 // they last minutes and a restart only means asking again.
 
@@ -32,6 +33,14 @@ export type TicketGrant =
     }
   | { kind: "save"; userId: string; input: UploadSaveInput }
   | { kind: "download"; userId: string; apiId: string }
+  | {
+      kind: "response"
+      userId: string
+      /** So another API saved under the same name can't take the ticket. */
+      apiId: string
+      /** The kept response, in `responses.ts`. */
+      responseId: string
+    }
 
 export type UploadTicket = TicketGrant & { expiresAt: number }
 

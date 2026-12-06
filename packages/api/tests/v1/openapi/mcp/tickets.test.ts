@@ -19,6 +19,22 @@ function ticket(userId = "user-id") {
 beforeEach(clearTickets)
 
 describe("upload tickets", () => {
+  test("a response ticket names its kept response and works once", () => {
+    const grant = {
+      kind: "response" as const,
+      userId: "user-id",
+      apiId: "api-id",
+      responseId: "response-id",
+    }
+    const value = issueTicket(grant, 1000)
+
+    expect(takeTicket(value, 2000)).toEqual({
+      ...grant,
+      expiresAt: 1000 + TICKET_TTL_MS,
+    })
+    expect(takeTicket(value, 2000)).toBeNull()
+  })
+
   test("work once", () => {
     const value = issueTicket(ticket(), 1000)
 

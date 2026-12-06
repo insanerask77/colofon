@@ -7,6 +7,7 @@ import { callResponseText, savedText } from "#v1/mcp/tools/openapi"
 import { requestMediaTypes } from "#v1/openapi/document/operations"
 import { MAX_DOCUMENT_BYTES } from "#v1/openapi/input"
 import {
+  apiStillUsable,
   type PreparedCall,
   preparedCall,
   saveApi,
@@ -14,6 +15,11 @@ import {
   uploadProblem,
   writtenText,
 } from "#v1/openapi/mcp/executor"
+import {
+  discardFile,
+  streamAndDiscard,
+  takeResponse,
+} from "#v1/openapi/mcp/responses"
 import { takeTicket, type UploadTicket } from "#v1/openapi/mcp/tickets"
 
 // `/mcp/upload`: the second step of `api_upload`, of an `api_save` whose
@@ -22,7 +28,8 @@ import { takeTicket, type UploadTicket } from "#v1/openapi/mcp/tickets"
 // URL, so no log holds it. A body is spooled to a temporary file, so the
 // size limit applies before anything is done with it. A call's is forwarded
 // byte for byte with its content type, checked again; a document is saved as
-// `api_save` saves it; a download ticket answers its `GET` with the text.
+// `api_save` saves it; a download ticket answers its `GET` with the text; a
+// response ticket answers its `GET` with the bytes of a call's binary body.
 
 export const UPLOAD_TICKET_HEADER = "x-upload-ticket"
 
@@ -100,6 +107,7 @@ async function spool(
 type CallTicket = Extract<UploadTicket, { kind: "call" }>
 type SaveTicket = Extract<UploadTicket, { kind: "save" }>
 type DownloadTicket = Extract<UploadTicket, { kind: "download" }>
+type ResponseTicket = Extract<UploadTicket, { kind: "response" }>
 
 type Upload = {
   ticket: CallTicket
@@ -243,6 +251,41 @@ async function serveDownload(ticket: DownloadTicket): Promise<Response> {
   })
 }
 
+/**
+ * The bytes of a call's binary response, as a download nothing renders. The
+ * response is spent whatever happens next; the API is checked again, since
+ * its share may have gone since the call.
+ */
+async function serveResponse(ticket: ResponseTicket): Promise<Response> {
+  const kept = takeResponse(ticket.responseId, ticket.userId)
+  if (kept === null) {
+    return answer(
+      401,
+      "The response is no longer kept: it was downloaded, it expired or a newer one replaced it. Call the operation again"
+    )
+  }
+  const usable = await apiStillUsable(ticket.userId, ticket.apiId)
+  if (!usable.ok) {
+    await discardFile(kept.file)
+    return answer(403, usable.message)
+  }
+  uploadLogger.info(
+    { userId: ticket.userId, apiId: ticket.apiId, bytes: kept.size },
+    "response downloaded"
+  )
+  const contentType = kept.contentType
+  return new Response(streamAndDiscard(kept.file), {
+    headers: {
+      "content-type":
+        contentType === "" ? "application/octet-stream" : contentType,
+      "content-length": String(kept.size),
+      "content-disposition": "attachment",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    },
+  })
+}
+
 export async function serveUpload(
   request: Request,
   options: UploadOptions = DEFAULT_UPLOAD_OPTIONS
@@ -253,6 +296,10 @@ export async function serveUpload(
   if (ticket.kind === "download") {
     if (!downloads) return answer(405, "Download with GET")
     return await serveDownload(ticket)
+  }
+  if (ticket.kind === "response") {
+    if (!downloads) return answer(405, "Download with GET")
+    return await serveResponse(ticket)
   }
   if (downloads) return answer(405, "Upload with POST or PUT")
   if (ticket.kind === "save") return await serveSave(request, ticket)

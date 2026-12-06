@@ -191,6 +191,7 @@ const openapi: OpenApiAccess = {
             truncated: false,
             complete: true,
           },
+          download: null,
         },
       }
     },

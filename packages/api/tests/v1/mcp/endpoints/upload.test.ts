@@ -1,4 +1,14 @@
-import { beforeEach, describe, expect, test } from "bun:test"
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   type OpenApiRow,
   openApiCredentialRow,
@@ -13,6 +23,12 @@ import {
   type UploadOptions,
 } from "#v1/mcp/endpoints/upload"
 import { columnsOf, encryptApiCredential } from "#v1/openapi/credential/secret"
+import {
+  addResponse,
+  clearResponses,
+  responsesDirectory,
+  useResponsesDirectory,
+} from "#v1/openapi/mcp/responses"
 import { clearTickets, issueTicket } from "#v1/openapi/mcp/tickets"
 
 const USER_ID = "user-id"
@@ -375,5 +391,130 @@ describe("a document's tickets", () => {
 
     expect([call.status, save.status, download.status]).toEqual([405, 405, 405])
     expect(fakeDb.calls()).toEqual([])
+  })
+})
+
+describe("a call's kept response", () => {
+  const IMAGE = new Uint8Array([137, 80, 78, 71, 0, 255, 254, 10])
+  let root = ""
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "colofon-upload-test-"))
+    useResponsesDirectory(join(root, "responses"))
+  })
+
+  afterAll(async () => {
+    await clearResponses()
+    useResponsesDirectory(undefined)
+    await rm(root, { recursive: true, force: true })
+  })
+
+  beforeEach(async () => {
+    await clearResponses()
+  })
+
+  /** A kept image and the ticket that downloads it. */
+  async function kept(userId = USER_ID): Promise<string> {
+    const directory = await responsesDirectory()
+    const file = join(directory, crypto.randomUUID())
+    await Bun.write(file, IMAGE)
+    const added = await addResponse({
+      userId,
+      file,
+      size: IMAGE.length,
+      contentType: "image/png",
+    })
+    if (!added.ok) throw new Error(added.reason)
+    return issueTicket({
+      kind: "response",
+      userId,
+      apiId: API_ID,
+      responseId: added.id,
+    })
+  }
+
+  function get(value: string, method = "GET"): Request {
+    return new Request("https://docs.example.org/mcp/upload", {
+      method,
+      headers: { "x-upload-ticket": value },
+    })
+  }
+
+  async function files(): Promise<string[]> {
+    return await readdir(await responsesDirectory())
+  }
+
+  test("is downloaded unchanged, as something nothing renders, and removed", async () => {
+    fakeDb.queue("query.openApi.findFirst", apiRow())
+    const value = await kept()
+
+    const response = await serveUpload(get(value))
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-type")).toBe("image/png")
+    expect(response.headers.get("content-length")).toBe("8")
+    expect(response.headers.get("content-disposition")).toBe("attachment")
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(IMAGE)
+    expect(await files()).toEqual([])
+  })
+
+  test("a second use is 401 and returns no bytes", async () => {
+    fakeDb.queue("query.openApi.findFirst", apiRow())
+    const value = await kept()
+    const first = await serveUpload(get(value))
+    await first.arrayBuffer()
+
+    const again = await serveUpload(get(value))
+
+    expect(again.status).toBe(401)
+  })
+
+  test("a response that is gone is 401", async () => {
+    fakeDb.queue("query.openApi.findFirst", apiRow())
+    const value = await kept()
+    await clearResponses()
+
+    const response = await serveUpload(get(value))
+
+    expect(response.status).toBe(401)
+    expect(await response.text()).toContain("no longer kept")
+  })
+
+  test("an API no longer available is 403, and the bytes are discarded", async () => {
+    fakeDb.queue("query.openApi.findFirst", undefined)
+    fakeDb.queue("select", [])
+    const value = await kept()
+
+    const response = await serveUpload(get(value))
+
+    expect(response.status).toBe(403)
+    expect(await response.text()).not.toContain("PNG")
+    expect(await files()).toEqual([])
+  })
+
+  test("only GET downloads it", async () => {
+    const value = await kept()
+
+    const response = await serveUpload(get(value, "POST"))
+
+    expect(response.status).toBe(405)
+    expect(fakeDb.calls()).toEqual([])
+  })
+
+  test("an upload's own binary answer is only described", async () => {
+    queue()
+    const { options } = sender(
+      () => new Response(IMAGE, { headers: { "content-type": "image/png" } })
+    )
+
+    const response = await serveUpload(upload(ticket()), options)
+
+    expect(response.status).toBe(200)
+    const shown = await response.text()
+    expect(shown).toContain("[Binary body not shown: image/png, 8 bytes]")
+    expect(shown).not.toContain("x-upload-ticket")
+    expect(await files()).toEqual([])
   })
 })

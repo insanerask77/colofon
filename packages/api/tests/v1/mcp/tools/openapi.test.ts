@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import type { CallToolResult } from "@modelcontextprotocol/server"
+import { noticesAbout } from "#tests/v1/mcp/tools/helpers"
 import {
+  apiCallTool,
   apiDeleteTool,
   apiDocumentTool,
   apiOperationsTool,
@@ -12,6 +14,7 @@ import {
   type OpenApiAccess,
 } from "#v1/mcp/tools/openapi"
 import type { Operation } from "#v1/openapi/document/operations"
+import type { ApiCallResponse } from "#v1/openapi/mcp/executor"
 
 const origin = "https://docs.example.org"
 
@@ -481,5 +484,81 @@ describe("api_document", () => {
     expect(text(result)).toContain(
       "curl -sS -H 'x-upload-ticket: TICKET' -o 'openapi.json' 'https://docs.example.org/mcp/upload'"
     )
+  })
+})
+
+describe("apiCallTool", () => {
+  const imageResponse: ApiCallResponse = {
+    method: "GET",
+    url: "https://grafana.acme.lan/api/render",
+    status: 200,
+    statusText: "OK",
+    headers: [["content-type", "image/png"]],
+    body: {
+      kind: "binary",
+      contentType: "image/png",
+      size: 204800,
+      complete: true,
+      kept: { state: "not-kept" },
+    },
+    download: null,
+  }
+
+  function call(response: ApiCallResponse) {
+    return apiCallTool({
+      openapi: access({ call: async () => ({ ok: true, value: response }) }),
+      ...noticesAbout(),
+      origin,
+      input: { address: "metricas", operation: "render" },
+    })
+  }
+
+  test("a binary body is offered as a download with its command", async () => {
+    const result = await call({
+      ...imageResponse,
+      download: { state: "ready", ticket: "ticket-1", expiresInSeconds: 300 },
+    })
+
+    const shown = text(result)
+    expect(shown).toContain("[Binary body not shown: image/png, 200 KB]")
+    expect(shown).toContain(
+      "curl -fsS -H 'x-upload-ticket: ticket-1' -o '/path/to/file' 'https://docs.example.org/mcp/upload'"
+    )
+    expect(shown).toContain("within 5 minutes")
+    expect(shown).toContain("the API is not called again")
+  })
+
+  test.each([
+    ["too-large", "over 100 MB"],
+    ["incomplete", "didn't arrive whole"],
+    ["store-full", "no room"],
+  ] as const)(
+    "a body that can't be kept says why: %s",
+    async (reason, said) => {
+      const result = await call({
+        ...imageResponse,
+        download: { state: "unavailable", reason },
+      })
+
+      const shown = text(result)
+      expect(shown).toContain(said)
+      expect(shown).not.toContain("x-upload-ticket")
+    }
+  )
+
+  test("a text response shows no download", async () => {
+    const result = await call({
+      ...imageResponse,
+      headers: [],
+      body: {
+        kind: "text",
+        text: "[]",
+        size: 2,
+        truncated: false,
+        complete: true,
+      },
+    })
+
+    expect(text(result)).not.toContain("curl")
   })
 })

@@ -6,7 +6,7 @@ import {
   type NoticeAboutScope,
   resourceNoticesSuffix,
 } from "#v1/mcp/tools/notices"
-import { bodyLines } from "#v1/mcp/tools/secrets"
+import { bodyLines, formatBytes } from "#v1/mcp/tools/secrets"
 import type { MultipartField } from "#v1/openapi/document/operations"
 import {
   allowSelfSigned,
@@ -21,9 +21,11 @@ import {
 import type {
   ApiCallResponse,
   OpenApiExecutor,
+  ResponseDownload,
   SavedApi,
   UploadGrant,
 } from "#v1/openapi/mcp/executor"
+import { MAX_RESPONSE_BYTES } from "#v1/openapi/mcp/responses"
 
 // The MCP's API tools. `apis` reads through `v1.openApi.list` as the caller,
 // like every other tool. The rest run the executor bound to the caller
@@ -459,11 +461,47 @@ export function callResponseText(response: ApiCallResponse): string {
   ].join("\n")
 }
 
+const NOT_DOWNLOADABLE = {
+  "too-large": `It is over ${formatBytes(MAX_RESPONSE_BYTES)}, so it can't be downloaded.`,
+  incomplete:
+    "It didn't arrive whole within the call's time, so it can't be downloaded.",
+  "store-full":
+    "The platform has no room to keep it right now: try again in a few minutes.",
+} satisfies Record<
+  Extract<ResponseDownload, { state: "unavailable" }>["reason"],
+  string
+>
+
+/** What a binary body's reader is told to do with the bytes it isn't shown. */
+function downloadText(download: ResponseDownload | null, url: string): string {
+  if (download === null) return ""
+  if (download.state === "unavailable") {
+    return `\n${NOT_DOWNLOADABLE[download.reason]}`
+  }
+  const command = [
+    "curl -fsS",
+    `-H 'x-upload-ticket: ${download.ticket}'`,
+    "-o '/path/to/file'",
+    `'${url}'`,
+  ].join(" ")
+  return [
+    "",
+    `Save the body with this command within ${download.expiresInSeconds / 60} minutes, replacing /path/to/file with where to put it. The ticket works once, even if the download fails; the API is not called again.`,
+    "",
+    "```sh",
+    command,
+    "```",
+    "",
+    "The bytes go from the platform to that file and never through this conversation. A newer binary response of yours may replace this one, and the credential is masked only in text, not inside the file.",
+  ].join("\n")
+}
+
 /** `api_call`: one operation called, its response masked. */
 export async function apiCallTool({
   openapi,
   notice,
   input,
+  origin,
 }: OpenApiToolScope &
   NoticeAboutScope & {
     input: z.infer<typeof apiCallInput>
@@ -474,7 +512,8 @@ export async function apiCallTool({
     kind: "api",
     name: input.address,
   })
-  return textResult(`${callResponseText(outcome.value)}${notices}`)
+  const download = downloadText(outcome.value.download, `${origin}/mcp/upload`)
+  return textResult(`${callResponseText(outcome.value)}${download}${notices}`)
 }
 
 /**

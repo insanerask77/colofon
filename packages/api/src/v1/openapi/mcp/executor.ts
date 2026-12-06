@@ -38,6 +38,12 @@ import {
 } from "#v1/openapi/document/operations"
 import { effectiveBaseUrl } from "#v1/openapi/document/read"
 import {
+  addResponse,
+  discardFile,
+  MAX_RESPONSE_BYTES,
+  responsesDirectory,
+} from "#v1/openapi/mcp/responses"
+import {
   issueTicket,
   TICKET_TTL_MS,
   type UploadInput,
@@ -47,6 +53,7 @@ import {
   assertOpenApiEnabled,
   type ResolvedApi,
   resolveApi,
+  usableApiById,
 } from "#v1/openapi/store/access"
 import {
   deleteApiByName,
@@ -85,6 +92,11 @@ export type ApiCallInput = {
   contentType?: string
 }
 
+/** What an agent can do with a binary body it can't be shown. */
+export type ResponseDownload =
+  | { state: "ready"; ticket: string; expiresInSeconds: number }
+  | { state: "unavailable"; reason: "too-large" | "incomplete" | "store-full" }
+
 /** The response as the agent sees it, the credential masked. */
 export type ApiCallResponse = {
   method: string
@@ -93,6 +105,8 @@ export type ApiCallResponse = {
   statusText: string
   headers: [string, string][]
   body: ResponseBody
+  /** Only for a binary body of a call that kept it, or tried to. */
+  download: ResponseDownload | null
 }
 
 export type ApiOperationsResult = {
@@ -469,6 +483,7 @@ export async function sendPreparedCall(
     const again = await applicationNow(call, options, true)
     if (!again.ok) return again
     masked.push(...(again.value?.masked ?? []))
+    await discardKept(sent.response.body)
     sent = await sendOnce(call, again.value, headers, body, options)
   }
   const mask = createMasker(masked, "credential")
@@ -485,6 +500,70 @@ export async function sendPreparedCall(
       statusText: mask(response.statusText),
       headers: response.headers.map(([name, value]) => [name, mask(value)]),
       body: maskBody(response.body, mask),
+      download: null,
+    },
+  }
+}
+
+/** Removes the file `body` was kept in, if it was. */
+async function discardKept(body: ResponseBody): Promise<void> {
+  if (body.kind !== "binary" || body.kept.state !== "stored") return
+  await discardFile(body.kept.file)
+}
+
+/** `options` that keep a binary body, unless they already say what to do. */
+async function keepingBinary(options: SendOptions): Promise<SendOptions> {
+  if (options.keepBinary !== undefined) return options
+  const directory = await responsesDirectory()
+  return { ...options, keepBinary: { directory, maxBytes: MAX_RESPONSE_BYTES } }
+}
+
+/**
+ * `response`, with a ticket to download its binary body when `send` kept it.
+ * The file's path never leaves here: the ticket stands for it.
+ */
+async function withDownload(
+  userId: string,
+  apiId: string,
+  response: ApiCallResponse
+): Promise<ApiCallResponse> {
+  const { body } = response
+  if (body.kind !== "binary" || body.kept.state === "not-kept") return response
+  const { kept } = body
+  const described = { ...body, kept: { state: "not-kept" as const } }
+  if (kept.state !== "stored") {
+    return {
+      ...response,
+      body: described,
+      download: { state: "unavailable", reason: kept.state },
+    }
+  }
+  const added = await addResponse({
+    userId,
+    file: kept.file,
+    size: body.size,
+    contentType: body.contentType,
+  })
+  if (!added.ok) {
+    return {
+      ...response,
+      body: described,
+      download: { state: "unavailable", reason: added.reason },
+    }
+  }
+  const ticket = issueTicket({
+    kind: "response",
+    userId,
+    apiId,
+    responseId: added.id,
+  })
+  return {
+    ...response,
+    body: described,
+    download: {
+      state: "ready",
+      ticket,
+      expiresInSeconds: added.expiresInMs / 1000,
     },
   }
 }
@@ -502,7 +581,16 @@ export async function executeApiCall(
   if (encoded.contentType !== null && !headers.has("content-type")) {
     headers.set("content-type", encoded.contentType)
   }
-  return await sendPreparedCall(prepared.value, headers, encoded.body, options)
+  const sent = await sendPreparedCall(
+    prepared.value,
+    headers,
+    encoded.body,
+    await keepingBinary(options)
+  )
+  if (!sent.ok) return sent
+  const { userId } = asViewer(viewer)
+  const value = await withDownload(userId, prepared.value.api.id, sent.value)
+  return { ok: true, value }
 }
 
 /** What a ticket lets an upload send. */
@@ -644,6 +732,22 @@ export function writtenText(
     assertOpenApiEnabled()
     return await documentOfApi(userId, apiId)
   })
+}
+
+/** Whether `userId` can still use the API `apiId`, or why not. */
+export async function apiStillUsable(
+  userId: string,
+  apiId: string
+): Promise<Outcome<null>> {
+  const found = await outcomeOf(async () => {
+    assertOpenApiEnabled()
+    return await usableApiById(userId, apiId)
+  })
+  if (!found.ok) return found
+  if (found.value === null) {
+    return refused("The API is no longer available to you")
+  }
+  return { ok: true, value: null }
 }
 
 /** The API tools' access, bound to one caller. */

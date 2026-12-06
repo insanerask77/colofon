@@ -1,4 +1,14 @@
-import { beforeEach, describe, expect, test } from "bun:test"
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   type OpenApiRow,
   openApiCredentialRow,
@@ -18,6 +28,14 @@ import {
   executeApiCall,
   requestUpload,
 } from "#v1/openapi/mcp/executor"
+import {
+  addResponse,
+  clearResponses,
+  MAX_STORED_BYTES,
+  responsesDirectory,
+  takeResponse,
+  useResponsesDirectory,
+} from "#v1/openapi/mcp/responses"
 import { clearTickets, takeTicket } from "#v1/openapi/mcp/tickets"
 
 const KEY = Buffer.alloc(32, 7).toString("base64")
@@ -110,11 +128,26 @@ const search: ApiCallInput = {
   query: { type: "dash-db" },
 }
 
-beforeEach(() => {
+let responsesRoot = ""
+
+beforeAll(async () => {
+  responsesRoot = await mkdtemp(join(tmpdir(), "colofon-executor-test-"))
+  useResponsesDirectory(join(responsesRoot, "responses"))
+})
+
+afterAll(async () => {
+  await clearResponses()
+  useResponsesDirectory(undefined)
+  await rm(responsesRoot, { recursive: true, force: true })
+})
+
+beforeEach(async () => {
   fakeDb.reset()
   resetEnv()
   testEnv.SECRETS_ENCRYPTION_KEY = KEY
   clearTokenCache()
+  clearTickets()
+  await clearResponses()
 })
 
 describe("executeApiCall", () => {
@@ -741,5 +774,114 @@ describe("an oauth2 credential", () => {
 
     expect(grant.ok).toBe(true)
     expect(sent).toHaveLength(0)
+  })
+})
+
+describe("a binary response", () => {
+  const PNG = new Uint8Array([137, 80, 78, 71, 0, 255, 254, 10])
+
+  function imageSender(bytes = PNG) {
+    return sender(
+      () => new Response(bytes, { headers: { "content-type": "image/png" } })
+    )
+  }
+
+  async function stored(): Promise<string[]> {
+    return await readdir(await responsesDirectory())
+  }
+
+  test("is kept and offered with a ticket, its path never shown", async () => {
+    queueOwn(apiRow())
+    const { options, sent } = imageSender()
+
+    const result = await executeApiCall(USER_ID, search, options)
+
+    if (!result.ok) throw new Error(result.message)
+    const { body, download } = result.value
+    expect(body).toMatchObject({
+      kind: "binary",
+      contentType: "image/png",
+      size: 8,
+      kept: { state: "not-kept" },
+    })
+    if (download?.state !== "ready") throw new Error("no ticket")
+    expect(sent).toHaveLength(1)
+    expect(download.expiresInSeconds).toBe(300)
+    const ticket = takeTicket(download.ticket)
+    if (ticket?.kind !== "response") throw new Error("not a response ticket")
+    expect(ticket).toMatchObject({ userId: USER_ID, apiId: API_ID })
+    const kept = takeResponse(ticket.responseId, USER_ID)
+    if (kept === null) throw new Error("not kept")
+    expect(kept).toMatchObject({ size: 8, contentType: "image/png" })
+    expect(new Uint8Array(await Bun.file(kept.file).arrayBuffer())).toEqual(PNG)
+    // A taken response's file is its taker's to remove.
+    await rm(kept.file)
+  })
+
+  test("a text response has nothing to download", async () => {
+    queueOwn(apiRow())
+    const { options } = sender()
+
+    const result = await executeApiCall(USER_ID, search, options)
+
+    if (!result.ok) throw new Error(result.message)
+    expect(result.value.download).toBeNull()
+    expect(await stored()).toEqual([])
+  })
+
+  test("one over the limit is described, with no ticket and no file", async () => {
+    queueOwn(apiRow())
+    const { options } = imageSender()
+    const directory = await responsesDirectory()
+
+    const result = await executeApiCall(USER_ID, search, {
+      ...options,
+      keepBinary: { directory, maxBytes: 4 },
+    })
+
+    if (!result.ok) throw new Error(result.message)
+    expect(result.value.download).toEqual({
+      state: "unavailable",
+      reason: "too-large",
+    })
+    expect(await stored()).toEqual([])
+  })
+
+  test("with the store full it is described and its file removed", async () => {
+    const directory = await responsesDirectory()
+    const file = join(directory, "other")
+    await Bun.write(file, "x")
+    await addResponse({
+      userId: "other-user",
+      file,
+      size: MAX_STORED_BYTES,
+      contentType: "application/zip",
+    })
+    queueOwn(apiRow())
+    const { options } = imageSender()
+
+    const result = await executeApiCall(USER_ID, search, options)
+
+    if (!result.ok) throw new Error(result.message)
+    expect(result.value.download).toEqual({
+      state: "unavailable",
+      reason: "store-full",
+    })
+    expect(await stored()).toEqual(["other"])
+  })
+
+  test("a refused call keeps nothing", async () => {
+    queueOwn(apiRow())
+    const { options, sent } = imageSender()
+
+    const result = await executeApiCall(
+      USER_ID,
+      { address: "grafana", operation: "nothing" },
+      options
+    )
+
+    expect(result.ok).toBe(false)
+    expect(sent).toEqual([])
+    expect(await stored()).toEqual([])
   })
 })

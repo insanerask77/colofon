@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { RenderedRequest } from "#lib/http/request"
 import {
   type FetchLike,
@@ -102,6 +105,7 @@ describe("send", () => {
       contentType: "application/zip",
       size: 100,
       complete: true,
+      kept: { state: "not-kept" },
     })
   })
 
@@ -162,5 +166,120 @@ describe("isTextual", () => {
     ["application/octet-stream", false],
   ])("%p is textual: %p", (type, expected) => {
     expect(isTextual(type)).toBe(expected)
+  })
+})
+
+describe("send keeping a binary body", () => {
+  let directory = ""
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "colofon-send-test-"))
+  })
+
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true })
+  })
+
+  const png = new Uint8Array([137, 80, 78, 71, 0, 1, 2, 3, 255, 254])
+
+  function binaryFetch(bytes: Uint8Array): FetchLike {
+    return async () =>
+      new Response(bytes, { headers: { "content-type": "image/png" } })
+  }
+
+  test("writes the bytes unchanged to a file of the directory", async () => {
+    const result = await send(
+      request,
+      options(binaryFetch(png), { keepBinary: { directory, maxBytes: 100 } })
+    )
+
+    if (!result.ok) throw new Error(result.failure)
+    const { body } = result.response
+    if (body.kind !== "binary" || body.kept.state !== "stored") {
+      throw new Error("the body was not stored")
+    }
+    expect(body).toMatchObject({
+      contentType: "image/png",
+      size: 10,
+      complete: true,
+    })
+    expect(body.kept.file.startsWith(directory)).toBe(true)
+    expect(
+      new Uint8Array(await Bun.file(body.kept.file).arrayBuffer())
+    ).toEqual(png)
+  })
+
+  test("keeps a body exactly at the cap", async () => {
+    const result = await send(
+      request,
+      options(binaryFetch(png), { keepBinary: { directory, maxBytes: 10 } })
+    )
+
+    if (!result.ok) throw new Error(result.failure)
+    expect(result.response.body).toMatchObject({
+      kept: { state: "stored" },
+    })
+  })
+
+  test("a body over the cap is not kept and is reported as larger", async () => {
+    const result = await send(
+      request,
+      options(binaryFetch(png), { keepBinary: { directory, maxBytes: 9 } })
+    )
+
+    if (!result.ok) throw new Error(result.failure)
+    expect(result.response.body).toMatchObject({
+      kind: "binary",
+      complete: false,
+      kept: { state: "too-large" },
+    })
+    expect(await readdir(directory)).toEqual([])
+  })
+
+  test("a body cut by the budget is not kept", async () => {
+    const fetch: FetchLike = async (_url, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(png)
+          init.signal?.addEventListener("abort", () =>
+            controller.error(init.signal?.reason)
+          )
+        },
+      })
+      return new Response(stream, {
+        headers: { "content-type": "application/zip" },
+      })
+    }
+
+    const result = await send(
+      request,
+      options(fetch, {
+        timeoutMs: 20,
+        keepBinary: { directory, maxBytes: 100 },
+      })
+    )
+
+    if (!result.ok) throw new Error(result.failure)
+    expect(result.response.body).toMatchObject({
+      kind: "binary",
+      size: 10,
+      complete: false,
+      kept: { state: "incomplete" },
+    })
+    expect(await readdir(directory)).toEqual([])
+  })
+
+  test("text bodies are not written to the directory", async () => {
+    const fetch: FetchLike = async () =>
+      new Response("hello", { headers: { "content-type": "text/plain" } })
+
+    const result = await send(
+      request,
+      options(fetch, { keepBinary: { directory, maxBytes: 100 } })
+    )
+
+    if (!result.ok) throw new Error(result.failure)
+    expect(result.response.body).toMatchObject({ kind: "text", text: "hello" })
+    expect(await readdir(directory)).toEqual([])
   })
 })
